@@ -22,10 +22,14 @@
   header { padding-top: 24px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
   h1 { font-size: 1.4rem; margin: 0; }
   .updated { color: var(--sub); font-size: .85rem; }
-  .periods { margin: 16px 0; display: flex; gap: 8px; flex-wrap: wrap; }
-  .periods button { border: 1px solid var(--line); background: var(--card); color: var(--text);
+  .periods { margin: 16px 0; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .periods .lbl { color: var(--sub); font-size: .85rem; margin-right: 4px; }
+  button.chip { border: 1px solid var(--line); background: var(--card); color: var(--text);
     padding: 6px 14px; border-radius: 999px; cursor: pointer; font-size: .9rem; }
-  .periods button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.chip:disabled { opacity: .35; cursor: not-allowed; }
+  .tfs { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 8px; }
+  .tfs button.chip { padding: 2px 9px; font-size: .78rem; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
   .card h2 { font-size: 1rem; margin: 0; }
@@ -60,11 +64,12 @@
     <ul id="events"><li class="meta">読み込み中…</li></ul>
   </section>
 
-  <div class="periods" role="group" aria-label="期間">
-    <button data-days="30">1か月</button>
-    <button data-days="90" aria-pressed="true">3か月</button>
-    <button data-days="365">1年</button>
-    <button data-days="730">2年</button>
+  <div class="periods" role="group" aria-label="期間（1日足のとき）">
+    <span class="lbl">期間（1日足のとき）</span>
+    <button class="chip" data-days="30">1か月</button>
+    <button class="chip" data-days="90" aria-pressed="true">3か月</button>
+    <button class="chip" data-days="365">1年</button>
+    <button class="chip" data-days="730">2年</button>
   </div>
 
   <div class="grid">
@@ -76,6 +81,7 @@
 
 <footer>
   <p>このページは情報を表示するだけです。売買をすすめるものではありません。</p>
+  <p>時刻はすべて日本時間です。押せない足のボタンは、無料の取り先からデータが取れないものです。</p>
   <p>データ：ドル円 <a href="https://frankfurter.dev/">Frankfurter</a>（1日1回の参考値）／
     ゴールド <a href="https://xaus.com/">XAUS</a>（ドル建て・1トロイオンス）／
     ビットコイン <a href="https://www.coingecko.com/en/api">Powered by CoinGecko</a>／
@@ -87,13 +93,101 @@ const fmt = (v, d = 2) => v.toLocaleString("ja-JP", { minimumFractionDigits: d, 
 const todayStr = new Date().toISOString().slice(0, 10);
 const daysAgo = (n) => { const d = new Date(); d.setUTCDate(d.getUTCDate() - n); return d.toISOString().slice(0, 10); };
 const getJson = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(r.status); return r.json(); };
+const MIN = 60e3, HOUR = 3600e3, DAY = 86400e3, JST = 9 * HOUR;
+const jstStr = (ms) => new Date(ms + JST).toISOString();
+// 分足・時間足の点：t はその足の始まり（ミリ秒）
+const intraPoint = (t, o, h, l, c) => {
+  const s = jstStr(t);
+  return { t, o, h, l, c, label: `${s.slice(0, 10)} ${s.slice(11, 16)}`, ax: `${s.slice(5, 10).replace("-", "/")} ${s.slice(11, 16)}` };
+};
+const dayPoint = (p) => ({ ...p, label: p.d, ax: p.d.slice(5).replace("-", "/") });
+const validCandle = (p) => p.l <= Math.min(p.o, p.c) && p.h >= Math.max(p.o, p.c);
+const MAX_BARS = 150; // 分足・時間足で表示する本数の上限
+
+// 細かい足をまとめて長い足を作る（例：1時間足4本 → 4時間足）
+function combine(pts, ms, offset = 0, minFirst = 1) {
+  const groups = new Map();
+  for (const p of pts) {
+    const k = Math.floor((p.t + offset) / ms);
+    const g = groups.get(k);
+    if (!g) groups.set(k, { k, o: p.o, h: p.h, l: p.l, c: p.c, n: 1 });
+    else { g.h = Math.max(g.h, p.h); g.l = Math.min(g.l, p.l); g.c = p.c; g.n++; }
+  }
+  const out = [...groups.values()];
+  if (out.length && out[0].n < minFirst) out.shift(); // 途中から始まる最初の足は外す
+  return out.map((g) => intraPoint(g.k * ms - offset, g.o, g.h, g.l, g.c));
+}
+
+// 同じ問い合わせは1分間使い回す（取り先の回数制限のため）
+const cache = {};
+async function cached(url) {
+  const c = cache[url];
+  if (c && Date.now() - c.at < MIN) return c.data;
+  const data = await getJson(url);
+  cache[url] = { at: Date.now(), data };
+  return data;
+}
+
+// ---------- 銘柄ごとの設定 ----------
+const ALL_TF = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
+const TF_LABEL = { "1m": "1分", "5m": "5分", "15m": "15分", "30m": "30分", "1h": "1時間", "4h": "4時間", "1d": "1日" };
+const CARDS = {
+  usdjpy: { title: "ドル円", unit: "円", digits: 2, tfs: ["1d"], tf: "1d" },
+  gold: { title: "ゴールド", unit: "ドル", digits: 1, tfs: ["1m", "5m", "15m", "30m", "1h", "4h", "1d"], tf: "1d" },
+  btc: { title: "ビットコイン", unit: "ドル", digits: 0, tfs: ["30m", "1h", "4h", "1d"], tf: "1d" },
+};
+let periodDays = 90;
+let usdjpy = [], gold = [];
+
+// XAUS：足の種類ごとの問い合わせ（4時間足は1時間足をまとめて作る）
+const GOLD_Q = {
+  "1m": ["range=1d&interval=1m", "1m"], "5m": ["range=5d&interval=5m", "5m"],
+  "15m": ["range=5d&interval=15m", "15m"], "30m": ["range=5d&interval=30m", "30m"],
+  "1h": ["range=1mo&interval=1h", "1h"], "4h": ["range=1mo&interval=1h", "1h"],
+};
+
+async function goldIntraday(tf) {
+  const [q, expect] = GOLD_Q[tf];
+  const json = await cached(`https://xaus.com/api/v1/chart?${q}`);
+  if (json.interval !== expect) throw new Error("interval");
+  let pts = json.points.map((p) => intraPoint(p.t * 1000, p.o, p.h, p.l, p.c)).filter(validCandle);
+  if (tf === "4h") pts = combine(pts, 4 * HOUR, JST);
+  return pts;
+}
+
+// CoinGecko（キーなし）：t は足の終わりの時刻なので、始まりに直す
+async function btcRaw(days, stepMs) {
+  const raw = await cached(`https://api.coingecko.com/api/v3/coins/bitcoin/ohlc?vs_currency=usd&days=${days}`);
+  return raw.map(([t, o, h, l, c]) => intraPoint(t - stepMs, o, h, l, c));
+}
+
+async function getPoints(id) {
+  const c = CARDS[id], tf = c.tf, from = daysAgo(periodDays);
+  if (id === "usdjpy") {
+    return { pts: usdjpy.filter((p) => p.d >= from), kind: "line", note: "線グラフ（1日1回の参考値）" };
+  }
+  if (id === "gold") {
+    if (tf === "1d") return { pts: gold.filter((p) => p.d >= from), kind: "candle", note: "ローソク足（1日足）" };
+    const pts = (await goldIntraday(tf)).slice(-MAX_BARS);
+    return { pts, kind: "candle", note: `ローソク足（${TF_LABEL[tf]}足・直近${pts.length}本）` };
+  }
+  // ビットコイン
+  if (tf === "30m") { const pts = (await btcRaw(1, 30 * MIN)).slice(-MAX_BARS); return { pts, kind: "candle", note: `ローソク足（30分足・直近${pts.length}本）` }; }
+  if (tf === "1h") { const pts = combine(await btcRaw(1, 30 * MIN), HOUR, 0, 2); return { pts, kind: "candle", note: `ローソク足（1時間足・直近${pts.length}本）` }; }
+  if (tf === "4h") { const pts = (await btcRaw(30, 4 * HOUR)).slice(-MAX_BARS); return { pts, kind: "candle", note: `ローソク足（4時間足・直近${pts.length}本）` }; }
+  if (periodDays <= 30) {
+    const pts = combine(await btcRaw(30, 4 * HOUR), DAY, JST, 6);
+    return { pts, kind: "candle", note: "ローソク足（1日足・日本時間の0時区切り）" };
+  }
+  const pts = await btcRaw(Math.min(periodDays, 365), 4 * DAY);
+  return { pts, kind: "candle", note: `ローソク足（4日足）・1日足は1か月まで${periodDays > 365 ? "・最長1年まで" : ""}` };
+}
 
 // ---------- チャート（SVG） ----------
-function drawChart(box, pts, kind, digits, label) {
+function drawChart(el, hv, pts, kind, digits, label) {
   const W = 640, H = 260, pl = 4, pr = 70, pt = 10, pb = 24;
-  if (!pts.length) { box.innerHTML = '<p class="msg">データがありません</p>'; return; }
-  const lo0 = Math.min(...pts.map(p => kind === "candle" ? p.l : p.c));
-  const hi0 = Math.max(...pts.map(p => kind === "candle" ? p.h : p.c));
+  const lo0 = Math.min(...pts.map((p) => kind === "candle" ? p.l : p.c));
+  const hi0 = Math.max(...pts.map((p) => kind === "candle" ? p.h : p.c));
   const pad = (hi0 - lo0) * 0.06 || hi0 * 0.01;
   const lo = lo0 - pad, hi = hi0 + pad;
   const iw = W - pl - pr, ih = H - pt - pb, n = pts.length, step = iw / n;
@@ -106,7 +200,7 @@ function drawChart(box, pts, kind, digits, label) {
   }
   for (let k = 0; k < 4; k++) {
     const i = Math.floor(n * (k + 0.5) / 4);
-    s += `<text class="axis" x="${x(i)}" y="${H - 6}" text-anchor="middle">${pts[i].label.slice(5, 10).replace("-", "/")}</text>`;
+    s += `<text class="axis" x="${x(i)}" y="${H - 6}" text-anchor="middle">${pts[i].ax}</text>`;
   }
   if (kind === "candle") {
     const bw = Math.max(1, step * 0.6);
@@ -118,12 +212,12 @@ function drawChart(box, pts, kind, digits, label) {
   } else {
     s += `<path d="${pts.map((p, i) => `${i ? "L" : "M"}${x(i)},${y(p.c)}`).join("")}" fill="none" stroke="var(--accent)" stroke-width="2"/>`;
   }
-  s += `<line id="cur" y1="${pt}" y2="${pt + ih}" stroke="var(--sub)" stroke-dasharray="3 3" visibility="hidden"/>`;
+  s += `<line class="cur" y1="${pt}" y2="${pt + ih}" stroke="var(--sub)" stroke-dasharray="3 3" visibility="hidden"/>`;
   s += `<rect x="${pl}" y="${pt}" width="${iw}" height="${ih}" fill="transparent"/></svg>`;
-  box.querySelector(".chart").innerHTML = s;
+  el.innerHTML = s;
 
-  const svg = box.querySelector("svg"), cur = svg.querySelector("#cur"), hv = box.querySelector(".hover");
-  const show = (e) => {
+  const svg = el.querySelector("svg"), cur = svg.querySelector(".cur");
+  svg.addEventListener("pointermove", (e) => {
     const r = svg.getBoundingClientRect();
     const i = Math.min(n - 1, Math.max(0, Math.floor(((e.clientX - r.left) / r.width * W - pl) / step)));
     const p = pts[i];
@@ -131,55 +225,43 @@ function drawChart(box, pts, kind, digits, label) {
     hv.textContent = kind === "candle"
       ? `${p.label}　始 ${fmt(p.o, digits)}　高 ${fmt(p.h, digits)}　安 ${fmt(p.l, digits)}　終 ${fmt(p.c, digits)}`
       : `${p.label}　${fmt(p.c, digits)}`;
-  };
-  svg.addEventListener("pointermove", show);
+  });
   svg.addEventListener("pointerleave", () => { cur.setAttribute("visibility", "hidden"); hv.textContent = ""; });
 }
 
-function renderCard(id, title, unit, pts, kind, digits, note) {
-  const box = document.getElementById(id);
-  const last = pts.at(-1), first = pts[0];
-  let head = `<h2>${title}</h2>`;
-  if (last) {
+// ---------- カード ----------
+function setupCard(id) {
+  const c = CARDS[id], box = document.getElementById(id);
+  box.innerHTML = `<h2>${c.title}</h2>
+    <div class="tfs" role="group" aria-label="足の種類">${ALL_TF.map((t) =>
+      `<button class="chip" data-tf="${t}" aria-pressed="${t === c.tf}" ${c.tfs.includes(t) ? "" : "disabled"}>${TF_LABEL[t]}</button>`).join("")}</div>
+    <div class="body"></div>`;
+  const buttons = box.querySelectorAll(".tfs button");
+  buttons.forEach((b) => b.addEventListener("click", () => {
+    c.tf = b.dataset.tf;
+    buttons.forEach((x) => x.setAttribute("aria-pressed", x === b));
+    update(id);
+  }));
+}
+
+let seq = 0;
+async function update(id) {
+  const c = CARDS[id], body = document.querySelector(`#${id} .body`), my = (c.req = ++seq);
+  body.innerHTML = '<p class="msg">読み込み中…</p>';
+  try {
+    const { pts, kind, note } = await getPoints(id);
+    if (c.req !== my) return; // あとから押したボタンの結果を優先する
+    if (!pts.length) { body.innerHTML = '<p class="msg">データがありません</p>'; return; }
+    const last = pts.at(-1), first = pts[0];
     const base = kind === "candle" ? first.o : first.c;
     const pct = (last.c - base) / base * 100;
-    head += `<div><span class="price">${fmt(last.c, digits)}</span><span class="meta"> ${unit}</span>
-      <span class="chg ${pct >= 0 ? "up" : "down"}">${pct >= 0 ? "+" : ""}${fmt(pct)}%（期間内）</span></div>`;
-  }
-  head += `<div class="meta">${note}</div><div class="hover"></div><div class="chart"></div>`;
-  box.innerHTML = head;
-  drawChart(box, pts, kind, digits, title);
-}
-
-// ---------- データ ----------
-let usdjpy = [], gold = [];
-const btcCache = {};
-
-async function loadBtc(days) {
-  const d = Math.min(days, 365);
-  if (!btcCache[d]) {
-    const raw = await getJson(`https://api.coingecko.com/api/v3/coins/bitcoin/ohlc?vs_currency=usd&days=${d}`);
-    btcCache[d] = raw.map(([t, o, h, l, c]) => {
-      const jst = new Date(t + 9 * 3600e3).toISOString();
-      return { o, h, l, c, label: `${jst.slice(0, 10)} ${jst.slice(11, 16)}` };
-    });
-  }
-  return btcCache[d];
-}
-
-async function render(days) {
-  const from = daysAgo(days);
-  renderCard("usdjpy", "ドル円", "円", usdjpy.filter(p => p.d >= from), "line", 2, "線グラフ（1日1回の参考値）");
-  renderCard("gold", "ゴールド", "ドル", gold.filter(p => p.d >= from), "candle", 1, "ローソク足（日足・1トロイオンスあたり）");
-  const btcBox = document.getElementById("btc");
-  btcBox.innerHTML = '<h2>ビットコイン</h2><p class="msg">読み込み中…</p>';
-  try {
-    const pts = await loadBtc(days);
-    const step = days <= 30 ? "4時間足" : "4日足";
-    const note = `ローソク足（${step}）${days > 365 ? "・ビットコインは最長1年まで" : ""}`;
-    renderCard("btc", "ビットコイン", "ドル", pts, "candle", 0, note);
+    body.innerHTML = `<div><span class="price">${fmt(last.c, c.digits)}</span><span class="meta"> ${c.unit}</span>
+      <span class="chg ${pct >= 0 ? "up" : "down"}">${pct >= 0 ? "+" : ""}${fmt(pct)}%（表示範囲内）</span></div>
+      <div class="meta">${note}</div><div class="hover"></div><div class="chart"></div>`;
+    drawChart(body.querySelector(".chart"), body.querySelector(".hover"), pts, kind, c.digits, c.title);
   } catch (e) {
-    btcBox.innerHTML = '<h2>ビットコイン</h2><p class="msg">いま取得できません。少し待ってから再読み込みしてください。</p>';
+    if (c.req !== my) return;
+    body.innerHTML = '<p class="msg">いま取得できません。少し待ってから、もう一度押してください。</p>';
   }
 }
 
@@ -191,7 +273,7 @@ function nfpJst(dateStr) {
     const t = new Date(Date.UTC(y, m - 1, d, 8 + off, 30));
     const ny = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", hour12: false }).format(t);
     if (Number(ny) === 8) {
-      const j = new Date(t.getTime() + 9 * 3600e3).toISOString();
+      const j = jstStr(t.getTime());
       return `${j.slice(5, 10).replace("-", "/")} ${j.slice(11, 16)}`;
     }
   }
@@ -200,38 +282,40 @@ function nfpJst(dateStr) {
 
 function renderEvents(fomc, nfp) {
   const items = [
-    ...fomc.meetings.map(m => ({ d: m.end, date: `${m.start.slice(5).replace("-", "/")}〜${m.end.slice(8)}（米国時間）`,
+    ...fomc.meetings.map((m) => ({ d: m.end, date: `${m.start.slice(5).replace("-", "/")}〜${m.end.slice(8)}（米国時間）`,
       text: "FOMC（米国の金利を決める会合）", tag: m.strategyOnly ? "政策決定なし" : (m.sep ? "経済見通しあり" : "") })),
-    ...nfp.releases.map(r => ({ d: r.date, date: `${nfpJst(r.date)}（日本時間）`,
+    ...nfp.releases.map((r) => ({ d: r.date, date: `${nfpJst(r.date)}（日本時間）`,
       text: `米国雇用統計（${Number(r.referenceMonth.slice(5))}月分）`, tag: "" })),
-  ].filter(e => e.d >= todayStr).sort((a, b) => a.d.localeCompare(b.d)).slice(0, 6);
+  ].filter((e) => e.d >= todayStr).sort((a, b) => a.d.localeCompare(b.d)).slice(0, 6);
   const soon = daysAgo(-7);
   document.getElementById("events").innerHTML = items.length
-    ? items.map(e => `<li class="${e.d <= soon ? "soon" : ""}"><span class="date">${e.date}</span>
+    ? items.map((e) => `<li class="${e.d <= soon ? "soon" : ""}"><span class="date">${e.date}</span>
         <span>${e.text}${e.tag ? `<span class="tag">${e.tag}</span>` : ""}</span></li>`).join("")
     : '<li class="meta">登録されている予定はありません</li>';
 }
 
 // ---------- 起動 ----------
 (async () => {
+  Object.keys(CARDS).forEach(setupCard);
   try {
     const [u, g, fomc, nfp] = await Promise.all(
-      ["usdjpy", "gold", "fomc", "nfp"].map(f => getJson(`data/${f}.json`)));
-    usdjpy = u.points.map(p => ({ ...p, label: p.d }));
-    gold = g.points.map(p => ({ ...p, label: p.d }));
+      ["usdjpy", "gold", "fomc", "nfp"].map((f) => getJson(`data/${f}.json`)));
+    usdjpy = u.points.map(dayPoint);
+    gold = g.points.map(dayPoint);
     const up = new Date(u.updatedAt);
     document.getElementById("updated").textContent =
-      `データ更新：${up.toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })}（ビットコインは開いた時点）`;
+      `1日足の更新：${up.toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })}（分足・時間足とビットコインは開いた時点）`;
     renderEvents(fomc, nfp);
   } catch (e) {
     document.getElementById("updated").textContent = "データを読み込めませんでした";
   }
   const buttons = document.querySelectorAll(".periods button");
-  buttons.forEach(b => b.addEventListener("click", () => {
-    buttons.forEach(x => x.setAttribute("aria-pressed", x === b));
-    render(Number(b.dataset.days));
+  buttons.forEach((b) => b.addEventListener("click", () => {
+    buttons.forEach((x) => x.setAttribute("aria-pressed", x === b));
+    periodDays = Number(b.dataset.days);
+    Object.keys(CARDS).forEach((id) => { if (CARDS[id].tf === "1d") update(id); });
   }));
-  render(90);
+  Object.keys(CARDS).forEach(update);
 })();
 </script>
 </body>
