@@ -44,7 +44,11 @@
   .head { display: flex; align-items: baseline; gap: 8px; }
   .head .close { display: none; margin-left: auto; padding: 2px 10px; font-size: .8rem; }
   .chart svg { cursor: zoom-in; }
-  .card.full { position: fixed; inset: 0; z-index: 10; border-radius: 0; border: 0; overflow: auto; }
+  /* 拡大表示：画面の真ん中に、幅は最大960px（画面の94%まで） */
+  .card.full { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 10;
+    width: min(960px, 94vw); max-height: 92vh; overflow: auto; box-shadow: 0 12px 40px rgba(0,0,0,.3); }
+  .backdrop { display: none; position: fixed; inset: 0; z-index: 9; background: rgba(0,0,0,.45); }
+  body.noscroll .backdrop { display: block; }
   .card.full .chart svg { cursor: crosshair; }
   .card.full .close { display: inline-block; }
   .card.full .hint { display: none; }
@@ -208,7 +212,8 @@ async function getPoints(id) {
 function drawChart(el, hv, pts, kind, digits, label, full) {
   // 実際の幅に合わせて描く（スマホでも文字が小さくならないように）。全画面のときは高さも画面に合わせる
   const W = Math.max(260, el.clientWidth || 640);
-  const H = full ? Math.max(240, window.innerHeight - el.getBoundingClientRect().top - 24)
+  // 拡大表示の高さ：画面の高さの約55%（260〜520の間）
+  const H = full ? Math.round(Math.min(520, Math.max(260, window.innerHeight * 0.55)))
                  : Math.round(Math.min(260, Math.max(200, W * 0.6)));
   const yTicks = full ? 8 : 4, xTicks = Math.max(3, Math.min(full ? 12 : 4, Math.floor(W / 110)));
   const pl = 4, pr = W < 500 ? 58 : 70, pt = 10, pb = 24;
@@ -296,6 +301,11 @@ function redraw(id) {
   drawChart(body.querySelector(".chart"), body.querySelector(".hover"), c.last.pts, c.last.kind, c.digits, c.title, c.full);
 }
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && fullId) setFull(fullId, false); });
+// 拡大表示の外側（暗い部分）を押しても閉じる
+const backdrop = document.createElement("div");
+backdrop.className = "backdrop";
+backdrop.addEventListener("click", () => { if (fullId) setFull(fullId, false); });
+document.body.appendChild(backdrop);
 let resizeTimer;
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer);
