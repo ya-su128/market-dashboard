@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>相場まとめ（ドル円・ゴールド・ビットコイン）</title>
+<style>
+  :root {
+    --bg: #f6f7f9; --card: #fff; --text: #1d2330; --sub: #5d6676; --line: #e3e6eb;
+    --up: #1a9c6b; --down: #d6455d; --accent: #2f6fde; --today: #fff4d6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #12151b; --card: #1b1f27; --text: #e8ebf0; --sub: #9aa3b2; --line: #2c323d;
+      --up: #3cc48f; --down: #f06b80; --accent: #6b9cf5; --today: #3a3220;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+    font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", sans-serif; line-height: 1.6; }
+  header, main, footer { max-width: 1080px; margin: 0 auto; padding: 0 16px; }
+  header { padding-top: 24px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 16px; }
+  h1 { font-size: 1.4rem; margin: 0; }
+  .updated { color: var(--sub); font-size: .85rem; }
+  .periods { margin: 16px 0; display: flex; gap: 8px; flex-wrap: wrap; }
+  .periods button { border: 1px solid var(--line); background: var(--card); color: var(--text);
+    padding: 6px 14px; border-radius: 999px; cursor: pointer; font-size: .9rem; }
+  .periods button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
+  .card h2 { font-size: 1rem; margin: 0; }
+  .price { font-size: 1.5rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .chg { font-size: .9rem; margin-left: 6px; font-variant-numeric: tabular-nums; }
+  .chg.up { color: var(--up); } .chg.down { color: var(--down); }
+  .meta { color: var(--sub); font-size: .8rem; }
+  .hover { color: var(--sub); font-size: .8rem; min-height: 1.3em; font-variant-numeric: tabular-nums; }
+  .chart svg { width: 100%; height: auto; display: block; touch-action: pan-y; }
+  .chart .axis { fill: var(--sub); font-size: 11px; }
+  .chart .grid-line { stroke: var(--line); }
+  .msg { color: var(--sub); font-size: .9rem; padding: 40px 0; text-align: center; }
+  .events { margin-top: 16px; }
+  .events ul { list-style: none; margin: 8px 0 0; padding: 0; }
+  .events li { display: flex; gap: 12px; padding: 8px; border-top: 1px solid var(--line); }
+  .events li.soon { background: var(--today); border-radius: 6px; }
+  .events .date { min-width: 9.5em; font-variant-numeric: tabular-nums; }
+  .tag { font-size: .75rem; border: 1px solid var(--line); border-radius: 4px; padding: 0 6px; margin-left: 6px; color: var(--sub); }
+  footer { color: var(--sub); font-size: .8rem; padding-top: 16px; padding-bottom: 32px; }
+  footer a { color: inherit; }
+</style>
+</head>
+<body>
+<header>
+  <h1>相場まとめ</h1>
+  <span class="updated" id="updated">読み込み中…</span>
+</header>
+
+<main>
+  <section class="card events">
+    <h2>これからの注目材料</h2>
+    <ul id="events"><li class="meta">読み込み中…</li></ul>
+  </section>
+
+  <div class="periods" role="group" aria-label="期間">
+    <button data-days="30">1か月</button>
+    <button data-days="90" aria-pressed="true">3か月</button>
+    <button data-days="365">1年</button>
+    <button data-days="730">2年</button>
+  </div>
+
+  <div class="grid">
+    <section class="card" id="usdjpy"></section>
+    <section class="card" id="gold"></section>
+    <section class="card" id="btc"></section>
+  </div>
+</main>
+
+<footer>
+  <p>このページは情報を表示するだけです。売買をすすめるものではありません。</p>
+  <p>データ：ドル円 <a href="https://frankfurter.dev/">Frankfurter</a>（1日1回の参考値）／
+    ゴールド <a href="https://xaus.com/">XAUS</a>（ドル建て・1トロイオンス）／
+    ビットコイン <a href="https://www.coingecko.com/en/api">Powered by CoinGecko</a>／
+    予定 <a href="https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm">FRB</a>・<a href="https://www.bls.gov/schedule/news_release/empsit.htm">BLS</a></p>
+</footer>
+
+<script>
+const fmt = (v, d = 2) => v.toLocaleString("ja-JP", { minimumFractionDigits: d, maximumFractionDigits: d });
+const todayStr = new Date().toISOString().slice(0, 10);
+const daysAgo = (n) => { const d = new Date(); d.setUTCDate(d.getUTCDate() - n); return d.toISOString().slice(0, 10); };
+const getJson = async (url) => { const r = await fetch(url); if (!r.ok) throw new Error(r.status); return r.json(); };
+
+// ---------- チャート（SVG） ----------
+function drawChart(box, pts, kind, digits, label) {
+  const W = 640, H = 260, pl = 4, pr = 70, pt = 10, pb = 24;
+  if (!pts.length) { box.innerHTML = '<p class="msg">データがありません</p>'; return; }
+  const lo0 = Math.min(...pts.map(p => kind === "candle" ? p.l : p.c));
+  const hi0 = Math.max(...pts.map(p => kind === "candle" ? p.h : p.c));
+  const pad = (hi0 - lo0) * 0.06 || hi0 * 0.01;
+  const lo = lo0 - pad, hi = hi0 + pad;
+  const iw = W - pl - pr, ih = H - pt - pb, n = pts.length, step = iw / n;
+  const x = (i) => pl + step * (i + 0.5), y = (v) => pt + (hi - v) / (hi - lo) * ih;
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${label}">`;
+  for (let k = 0; k <= 4; k++) {
+    const v = lo + (hi - lo) * k / 4, yy = y(v);
+    s += `<line class="grid-line" x1="${pl}" x2="${W - pr}" y1="${yy}" y2="${yy}"/>`;
+    s += `<text class="axis" x="${W - pr + 6}" y="${yy + 4}">${fmt(v, digits)}</text>`;
+  }
+  for (let k = 0; k < 4; k++) {
+    const i = Math.floor(n * (k + 0.5) / 4);
+    s += `<text class="axis" x="${x(i)}" y="${H - 6}" text-anchor="middle">${pts[i].label.slice(5, 10).replace("-", "/")}</text>`;
+  }
+  if (kind === "candle") {
+    const bw = Math.max(1, step * 0.6);
+    pts.forEach((p, i) => {
+      const c = p.c >= p.o ? "var(--up)" : "var(--down)";
+      s += `<line x1="${x(i)}" x2="${x(i)}" y1="${y(p.h)}" y2="${y(p.l)}" stroke="${c}"/>`;
+      s += `<rect x="${x(i) - bw / 2}" y="${y(Math.max(p.o, p.c))}" width="${bw}" height="${Math.max(1, Math.abs(y(p.o) - y(p.c)))}" fill="${c}"/>`;
+    });
+  } else {
+    s += `<path d="${pts.map((p, i) => `${i ? "L" : "M"}${x(i)},${y(p.c)}`).join("")}" fill="none" stroke="var(--accent)" stroke-width="2"/>`;
+  }
+  s += `<line id="cur" y1="${pt}" y2="${pt + ih}" stroke="var(--sub)" stroke-dasharray="3 3" visibility="hidden"/>`;
+  s += `<rect x="${pl}" y="${pt}" width="${iw}" height="${ih}" fill="transparent"/></svg>`;
+  box.querySelector(".chart").innerHTML = s;
+
+  const svg = box.querySelector("svg"), cur = svg.querySelector("#cur"), hv = box.querySelector(".hover");
+  const show = (e) => {
+    const r = svg.getBoundingClientRect();
+    const i = Math.min(n - 1, Math.max(0, Math.floor(((e.clientX - r.left) / r.width * W - pl) / step)));
+    const p = pts[i];
+    cur.setAttribute("x1", x(i)); cur.setAttribute("x2", x(i)); cur.setAttribute("visibility", "visible");
+    hv.textContent = kind === "candle"
+      ? `${p.label}　始 ${fmt(p.o, digits)}　高 ${fmt(p.h, digits)}　安 ${fmt(p.l, digits)}　終 ${fmt(p.c, digits)}`
+      : `${p.label}　${fmt(p.c, digits)}`;
+  };
+  svg.addEventListener("pointermove", show);
+  svg.addEventListener("pointerleave", () => { cur.setAttribute("visibility", "hidden"); hv.textContent = ""; });
+}
+
+function renderCard(id, title, unit, pts, kind, digits, note) {
+  const box = document.getElementById(id);
+  const last = pts.at(-1), first = pts[0];
+  let head = `<h2>${title}</h2>`;
+  if (last) {
+    const base = kind === "candle" ? first.o : first.c;
+    const pct = (last.c - base) / base * 100;
+    head += `<div><span class="price">${fmt(last.c, digits)}</span><span class="meta"> ${unit}</span>
+      <span class="chg ${pct >= 0 ? "up" : "down"}">${pct >= 0 ? "+" : ""}${fmt(pct)}%（期間内）</span></div>`;
+  }
+  head += `<div class="meta">${note}</div><div class="hover"></div><div class="chart"></div>`;
+  box.innerHTML = head;
+  drawChart(box, pts, kind, digits, title);
+}
+
+// ---------- データ ----------
+let usdjpy = [], gold = [];
+const btcCache = {};
+
+async function loadBtc(days) {
+  const d = Math.min(days, 365);
+  if (!btcCache[d]) {
+    const raw = await getJson(`https://api.coingecko.com/api/v3/coins/bitcoin/ohlc?vs_currency=usd&days=${d}`);
+    btcCache[d] = raw.map(([t, o, h, l, c]) => {
+      const jst = new Date(t + 9 * 3600e3).toISOString();
+      return { o, h, l, c, label: `${jst.slice(0, 10)} ${jst.slice(11, 16)}` };
+    });
+  }
+  return btcCache[d];
+}
+
+async function render(days) {
+  const from = daysAgo(days);
+  renderCard("usdjpy", "ドル円", "円", usdjpy.filter(p => p.d >= from), "line", 2, "線グラフ（1日1回の参考値）");
+  renderCard("gold", "ゴールド", "ドル", gold.filter(p => p.d >= from), "candle", 1, "ローソク足（日足・1トロイオンスあたり）");
+  const btcBox = document.getElementById("btc");
+  btcBox.innerHTML = '<h2>ビットコイン</h2><p class="msg">読み込み中…</p>';
+  try {
+    const pts = await loadBtc(days);
+    const step = days <= 30 ? "4時間足" : "4日足";
+    const note = `ローソク足（${step}）${days > 365 ? "・ビットコインは最長1年まで" : ""}`;
+    renderCard("btc", "ビットコイン", "ドル", pts, "candle", 0, note);
+  } catch (e) {
+    btcBox.innerHTML = '<h2>ビットコイン</h2><p class="msg">いま取得できません。少し待ってから再読み込みしてください。</p>';
+  }
+}
+
+// ---------- 予定 ----------
+function nfpJst(dateStr) {
+  // 米国東部時間 8:30 を日本時間に直す（夏時間を考慮）
+  const [y, m, d] = dateStr.split("-").map(Number);
+  for (const off of [4, 5]) {
+    const t = new Date(Date.UTC(y, m - 1, d, 8 + off, 30));
+    const ny = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", hour12: false }).format(t);
+    if (Number(ny) === 8) {
+      const j = new Date(t.getTime() + 9 * 3600e3).toISOString();
+      return `${j.slice(5, 10).replace("-", "/")} ${j.slice(11, 16)}`;
+    }
+  }
+  return dateStr;
+}
+
+function renderEvents(fomc, nfp) {
+  const items = [
+    ...fomc.meetings.map(m => ({ d: m.end, date: `${m.start.slice(5).replace("-", "/")}〜${m.end.slice(8)}（米国時間）`,
+      text: "FOMC（米国の金利を決める会合）", tag: m.strategyOnly ? "政策決定なし" : (m.sep ? "経済見通しあり" : "") })),
+    ...nfp.releases.map(r => ({ d: r.date, date: `${nfpJst(r.date)}（日本時間）`,
+      text: `米国雇用統計（${Number(r.referenceMonth.slice(5))}月分）`, tag: "" })),
+  ].filter(e => e.d >= todayStr).sort((a, b) => a.d.localeCompare(b.d)).slice(0, 6);
+  const soon = daysAgo(-7);
+  document.getElementById("events").innerHTML = items.length
+    ? items.map(e => `<li class="${e.d <= soon ? "soon" : ""}"><span class="date">${e.date}</span>
+        <span>${e.text}${e.tag ? `<span class="tag">${e.tag}</span>` : ""}</span></li>`).join("")
+    : '<li class="meta">登録されている予定はありません</li>';
+}
+
+// ---------- 起動 ----------
+(async () => {
+  try {
+    const [u, g, fomc, nfp] = await Promise.all(
+      ["usdjpy", "gold", "fomc", "nfp"].map(f => getJson(`data/${f}.json`)));
+    usdjpy = u.points.map(p => ({ ...p, label: p.d }));
+    gold = g.points.map(p => ({ ...p, label: p.d }));
+    const up = new Date(u.updatedAt);
+    document.getElementById("updated").textContent =
+      `データ更新：${up.toLocaleString("ja-JP", { timeZone: "Asia/Tokyo" })}（ビットコインは開いた時点）`;
+    renderEvents(fomc, nfp);
+  } catch (e) {
+    document.getElementById("updated").textContent = "データを読み込めませんでした";
+  }
+  const buttons = document.querySelectorAll(".periods button");
+  buttons.forEach(b => b.addEventListener("click", () => {
+    buttons.forEach(x => x.setAttribute("aria-pressed", x === b));
+    render(Number(b.dataset.days));
+  }));
+  render(90);
+})();
+</script>
+</body>
+</html>
