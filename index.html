@@ -41,6 +41,14 @@
   .chart svg { width: 100%; height: auto; display: block; touch-action: pan-y; }
   .chart .axis { fill: var(--sub); font-size: 11px; }
   .chart .grid-line { stroke: var(--line); }
+  .head { display: flex; align-items: baseline; gap: 8px; }
+  .head .close { display: none; margin-left: auto; padding: 2px 10px; font-size: .8rem; }
+  .chart svg { cursor: zoom-in; }
+  .card.full { position: fixed; inset: 0; z-index: 10; border-radius: 0; border: 0; overflow: auto; }
+  .card.full .chart svg { cursor: crosshair; }
+  .card.full .close { display: inline-block; }
+  .card.full .hint { display: none; }
+  body.noscroll { overflow: hidden; }
   .msg { color: var(--sub); font-size: .9rem; padding: 40px 0; text-align: center; }
   .events { margin-top: 16px; }
   .events ul { list-style: none; margin: 8px 0 0; padding: 0; }
@@ -184,22 +192,26 @@ async function getPoints(id) {
 }
 
 // ---------- チャート（SVG） ----------
-function drawChart(el, hv, pts, kind, digits, label) {
-  const W = 640, H = 260, pl = 4, pr = 70, pt = 10, pb = 24;
+function drawChart(el, hv, pts, kind, digits, label, full) {
+  // ふだんは 640×260 の縮小表示。全画面のときは画面の大きさに合わせて描く
+  const W = full ? Math.max(320, el.clientWidth) : 640;
+  const H = full ? Math.max(240, window.innerHeight - el.getBoundingClientRect().top - 24) : 260;
+  const yTicks = full ? 8 : 4, xTicks = full ? Math.max(4, Math.floor(W / 140)) : 4;
+  const pl = 4, pr = 70, pt = 10, pb = 24;
   const lo0 = Math.min(...pts.map((p) => kind === "candle" ? p.l : p.c));
   const hi0 = Math.max(...pts.map((p) => kind === "candle" ? p.h : p.c));
   const pad = (hi0 - lo0) * 0.06 || hi0 * 0.01;
   const lo = lo0 - pad, hi = hi0 + pad;
   const iw = W - pl - pr, ih = H - pt - pb, n = pts.length, step = iw / n;
   const x = (i) => pl + step * (i + 0.5), y = (v) => pt + (hi - v) / (hi - lo) * ih;
-  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${label}">`;
-  for (let k = 0; k <= 4; k++) {
-    const v = lo + (hi - lo) * k / 4, yy = y(v);
+  let s = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${label}"${full ? ` style="height:${H}px"` : ""}>`;
+  for (let k = 0; k <= yTicks; k++) {
+    const v = lo + (hi - lo) * k / yTicks, yy = y(v);
     s += `<line class="grid-line" x1="${pl}" x2="${W - pr}" y1="${yy}" y2="${yy}"/>`;
     s += `<text class="axis" x="${W - pr + 6}" y="${yy + 4}">${fmt(v, digits)}</text>`;
   }
-  for (let k = 0; k < 4; k++) {
-    const i = Math.floor(n * (k + 0.5) / 4);
+  for (let k = 0; k < xTicks; k++) {
+    const i = Math.floor(n * (k + 0.5) / xTicks);
     s += `<text class="axis" x="${x(i)}" y="${H - 6}" text-anchor="middle">${pts[i].ax}</text>`;
   }
   if (kind === "candle") {
@@ -232,7 +244,8 @@ function drawChart(el, hv, pts, kind, digits, label) {
 // ---------- カード ----------
 function setupCard(id) {
   const c = CARDS[id], box = document.getElementById(id);
-  box.innerHTML = `<h2>${c.title}</h2>
+  box.innerHTML = `<div class="head"><h2>${c.title}</h2><span class="meta hint">チャートをクリックで拡大</span>
+    <button class="chip close" aria-label="全画面表示を閉じる">✕ 閉じる</button></div>
     <div class="tfs" role="group" aria-label="足の種類">${ALL_TF.map((t) =>
       `<button class="chip" data-tf="${t}" aria-pressed="${t === c.tf}" ${c.tfs.includes(t) ? "" : "disabled"}>${TF_LABEL[t]}</button>`).join("")}</div>
     <div class="body"></div>`;
@@ -242,7 +255,33 @@ function setupCard(id) {
     buttons.forEach((x) => x.setAttribute("aria-pressed", x === b));
     update(id);
   }));
+  box.querySelector(".close").addEventListener("click", () => setFull(id, false));
+  box.querySelector(".body").addEventListener("click", (e) => {
+    if (!c.full && e.target.closest(".chart svg")) setFull(id, true);
+  });
 }
+
+// ---------- 全画面表示 ----------
+let fullId = null;
+function setFull(id, on) {
+  if (on && fullId && fullId !== id) setFull(fullId, false);
+  CARDS[id].full = on;
+  fullId = on ? id : null;
+  document.getElementById(id).classList.toggle("full", on);
+  document.body.classList.toggle("noscroll", on);
+  redraw(id);
+}
+function redraw(id) {
+  const c = CARDS[id], body = document.querySelector(`#${id} .body`);
+  if (!c.last || !body.querySelector(".chart")) return;
+  drawChart(body.querySelector(".chart"), body.querySelector(".hover"), c.last.pts, c.last.kind, c.digits, c.title, c.full);
+}
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && fullId) setFull(fullId, false); });
+let resizeTimer;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if (fullId) redraw(fullId); }, 150);
+});
 
 let seq = 0;
 async function update(id) {
@@ -258,7 +297,8 @@ async function update(id) {
     body.innerHTML = `<div><span class="price">${fmt(last.c, c.digits)}</span><span class="meta"> ${c.unit}</span>
       <span class="chg ${pct >= 0 ? "up" : "down"}">${pct >= 0 ? "+" : ""}${fmt(pct)}%（表示範囲内）</span></div>
       <div class="meta">${note}</div><div class="hover"></div><div class="chart"></div>`;
-    drawChart(body.querySelector(".chart"), body.querySelector(".hover"), pts, kind, c.digits, c.title);
+    c.last = { pts, kind };
+    redraw(id);
   } catch (e) {
     if (c.req !== my) return;
     body.innerHTML = '<p class="msg">いま取得できません。少し待ってから、もう一度押してください。</p>';
